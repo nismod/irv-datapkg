@@ -308,7 +308,7 @@ Layer ids follow the dataset id rule. Collection fields are as in section 3,
 with `irv:upstream_url` = the producer's repository URL, `irv:upstream_version`
 = `irv:commit`, `irv:versions` = `[run]`, `license`/`sci:citation` covering the
 inputs the layer derives from (e.g. GADM terms for boundaries), and
-`irv:access` = `public`. Private results are not specified yet.
+`irv:access` = `public` or `private` (see "Private layers" below).
 
 Layer ids that consumers rely on (open-gira, infra-risk-vis):
 
@@ -356,6 +356,143 @@ As section 4, plus:
 - Publish the run root with `irv_datapkg.publish.publish(local_run,
   "{BASE}/results/open-gira/{run}", include_private=False)` (data, items,
   collections, then the run root), and only then add the run to the index.
+
+### Private layers (proposed)
+
+Status: proposed (ADR 0010). Not implemented yet.
+
+Some layers derive from inputs that may not be redistributed: GADM boundaries
+(ADR 0009), IRIS, CHAZ or Emanuel tracks, unreleased NbS suitability layers.
+Such a layer is **private**. A run can then be all public, mixed, or all
+private. Private layers follow the same rule as private datasets (section 1):
+they live only under `{BASE}-private`, in the same layout.
+
+```
+{BASE}/results/open-gira/
+  catalog.json                        # public index: runs with a public part
+  {run}/catalog.json                  # public run root: public layers only
+  {run}/inputs/config.yaml            # possibly redacted (see below)
+  {run}/inputs/datapkg.lock.yaml
+  {run}/{public layer}/...
+{BASE}-private/results/open-gira/
+  catalog.json                        # private index: runs with a private part
+  {run}/catalog.json                  # private run root: private layers only
+  {run}/inputs/config.yaml            # always the full config
+  {run}/inputs/datapkg.lock.yaml
+  {run}/{private layer}/...
+```
+
+The private run root of `{BASE}/results/open-gira/{run}` is
+`{BASE}-private/results/open-gira/{run}`, not `{run}-private`: appending
+`-private` to the run root would put private files inside the public prefix.
+Clients MUST derive the private run root from `{BASE}` and the run id (or take
+it explicitly), never by appending `-private` to the run root.
+
+#### Deciding a layer's access
+
+- Each layer collection MUST list the catalogue datasets it derives from in
+  `irv:derived_from`: ids from the run's input lock, e.g.
+  `["boundaries_gadm"]` or `["openstreetmap", "aqueduct_flood"]`.
+  Producer outputs that read no catalogue dataset list `[]`.
+- A layer is private if any dataset in `irv:derived_from` is private in the
+  input lock, or if the producer config marks it private.
+- The producer MUST refuse to publish a layer as public when an input it
+  derives from is private, unless the config sets
+  `access_override: {reason: ...}` for that layer. The reason is recorded in
+  the collection as `irv:access_override` (e.g. a licence permission received).
+- A layer's `license` reflects its most restrictive input. Use `other` with a
+  `license` link to the governing terms when there is no SPDX id.
+
+With today's inputs this makes `admin_boundaries` and `hydrobasins_gadm`
+private (GADM), `nbs_opportunities` private until NbS suitability is released,
+and any damages layer computed from IRIS, CHAZ or Emanuel tracks private.
+
+#### Run roots
+
+- Each part of the run has its own root `catalog.json`. Both carry the same
+  `irv:producer`, `irv:run`, `irv:commit`, `irv:dirty`, `irv:config_hash`,
+  `irv:input_lock` and `irv:created`.
+- Both roots carry `irv:layers`: a map of **every** layer id in the run to its
+  access, e.g. `{"rail_edges": "public", "admin_boundaries": "private"}`. A
+  consumer of the public part can then see that a private layer exists without
+  being able to read it. Layer ids MUST NOT carry sensitive information.
+- `child` links in a root point only at that root's own layers.
+- An all-private run has no public root and is not listed in the public index.
+- `id` is `{producer}-{run}` in both roots.
+
+#### Inputs
+
+- `irv:config_hash` is computed from the full config, as before.
+- The private root, when present, always holds the full `inputs/config.yaml`.
+- The public root holds `inputs/config.yaml` with the keys listed in the
+  producer setting `redact_config_keys` replaced by the string `"<redacted>"`
+  (default: none). It then sets `irv:config_redacted: true`, and its hash no
+  longer matches `irv:config_hash`; the private copy does.
+- `inputs/datapkg.lock.yaml` is copied to every part of the run. It names
+  private datasets by id and records the irv-datapkg bases, not credentials.
+
+#### Indexes
+
+- The public index lists runs that have a public root; the private index lists
+  runs that have a private root. A mixed run is in both.
+- Both are mutable and are updated only after that part of the run is
+  published.
+
+#### Immutability and publishing
+
+- Both parts of a run are immutable, as before. A layer's access cannot change
+  within a run: to make a private layer public (for example after a licence
+  permission), publish a new run revision (`-r{N+1}`).
+- Publish the private part first, then the public part, then the private
+  index, then the public index. This uses the existing private/public ordering
+  of `irv_datapkg.publish.publish`, with `local_private`/`remote_private` set
+  to the private run roots.
+- Locally, the producer writes the public part under `{catalogue_dir}/{run}/`
+  and the private part under `{catalogue_private_dir}/{run}/`, a separate
+  setting that MUST NOT be inside `catalogue_dir`.
+
+#### Consuming and locking
+
+- Open both parts with `Catalog.open_run(base, producer, run)` (proposed
+  client helper), which sets `base={BASE}/results/{producer}/{run}` and
+  `private_base={BASE}-private/results/{producer}/{run}`. Without credentials
+  for the private prefix, private layers are listed in `irv:layers` but
+  fetching them raises an access error naming the layer.
+- A results lock records both roots: `base` = the public run root and
+  `private_base` = the private run root. `write_lock` already writes
+  `private_base` whenever it is not `{base}-private`, which is always the case
+  here.
+- Consumers that serve data to the public (e.g. infra-risk-vis vector tiles)
+  MUST NOT serve private layers, or anything derived from them, unless the
+  layer's licence allows it. Serving GADM-derived boundaries as public map
+  tiles needs either GADM's permission or a switch to geoBoundaries.
+
+#### Validation
+
+`validate` on a run checks, in addition to the rules above:
+
+- every collection's `irv:access` matches the root it sits under, and every
+  layer in `irv:layers` is under the matching root;
+- the two roots agree on every shared field;
+- no public layer derives from a private dataset in the input lock without
+  `irv:access_override`;
+- the public index lists no run without a public root.
+
+#### Implementation (next steps)
+
+1. irv-datapkg: schema (`irv:layers`, `irv:derived_from`,
+   `irv:access_override`, `irv:config_redacted`), `Catalog.open_run`, the
+   validation rules above, and lock support for a results run with a private
+   root. Tests with a synthetic mixed run.
+2. open-gira (`src/open_gira/results.py`, `workflow/publish/results.smk`):
+   per-layer `derived_from` in `DEFAULT_LAYERS`, access decided from the
+   input lock, `access_override` and `redact_config_keys` settings, writing
+   both parts, and publishing them in order. Mark `admin_boundaries`,
+   `hydrobasins_gadm` and `nbs_opportunities` with their inputs.
+3. infra-risk-vis (`etl/scripts/og_results.py`): open runs with
+   `Catalog.open_run`, take private-prefix credentials from `.etl.env`, and
+   refuse to build public tiles from a private layer unless the pipeline
+   config explicitly allows it, naming the licence.
 
 ### Consuming a run
 
