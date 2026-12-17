@@ -60,6 +60,19 @@ export CDSAPI_KEY=$(cat CDSAPI_KEY)
 export CDSAPI_URL=$(cat CDSAPI_URL)
 ```
 
+The workflow builds each dataset in tiers: a T0 raw mirror with provenance, T1
+analysis-ready global layers (COG / GeoParquet) registered in a local STAC
+catalogue, and T2 country extracts (the Zenodo packages). Paths come from
+[`config.json`](./config.json): `workspace_dir` (default `workspace`), and
+`raw_dir`, `build_dir` and `catalogue_base` under it. See
+[`docs/recipes.md`](docs/recipes.md) for the layout, the targets (`all_t1`,
+`all_t1_{dataset}`) and how to add a dataset. On the production machine, point
+the workspace at the mounted drive:
+
+```bash
+snakemake --cores 8 --config workspace_dir=/path/to/workspace all_t1
+```
+
 Check what will be run, if we ask for everything produced by the rule `all`,
 before running the workflow for real:
 
@@ -125,6 +138,59 @@ python scripts/record_zenodo_view_download_stats.py
 The script reads `records.csv` from the repository's `main` branch and writes
 the results to `stats.csv` in the current directory.
 
+### Catalogue client
+
+irv-datapkg publishes analysis-ready (T1) datasets as a static STAC catalogue
+under one base URI. See [`docs/catalogue-spec.md`](docs/catalogue-spec.md) for
+the contract and [`docs/adr`](docs/adr) for the decisions behind it. The
+`irv_datapkg.catalog` module and the `irv-datapkg` command read the catalogue
+from any fsspec root: a local path, `file://`, `s3://` or `https://`.
+
+```python
+from irv_datapkg.catalog import Catalog, extract
+
+cat = Catalog.open("s3://bucket/irv-datapkg", release="2026.1")
+items = cat.items("aqueduct_flood", hazard="river", rcp="4.5", return_period=100)
+cat.href(items[0])                   # /vsis3/... path for windowed reads with GDAL/rasterio
+cat.fetch(items[0], "input/")        # download, verify sha256, cache locally
+cat.fetch(items[0], "input/a.tif", link="hardlink")  # no second copy on disk
+cat.fetch(items[0], "input/a.tif", cache=False)      # stream straight to dest
+cat.items("aqueduct_flood", gcm=Catalog.ABSENT, strict=True)  # property absent/null
+items[0].asset.source_filename       # upstream file name (irv:source_filename)
+extract(items[0], "clip.tif", bbox=(-1.0, 50.0, 2.0, 53.0))
+
+# lock only what you use, check it, and fetch from it (also from a mirror)
+cat.write_lock("datapkg.lock.yaml", select={"aqueduct_flood": {"return_period": [100, 1000]}})
+assert cat.lock_matches("datapkg.lock.yaml", datasets=["aqueduct_flood"])
+locked = Catalog.from_lock("datapkg.lock.yaml", base="/mnt/mirror/irv-datapkg")
+locked.fetch_locked("aqueduct_flood", "inunriver_rcp4p5_gfdl_2050_rp0100", "input/")
+```
+
+```bash
+irv-datapkg lock --base s3://bucket/irv-datapkg --release 2026.1 aqueduct_flood
+irv-datapkg lock --base s3://bucket/irv-datapkg --release 2026.1 -p aqueduct_flood:return_period=100
+irv-datapkg lock --base s3://bucket/irv-datapkg --release 2026.1 aqueduct_flood --check
+irv-datapkg fetch aqueduct_flood --lock datapkg.lock.yaml -p return_period=100 -o input/ --link hardlink
+irv-datapkg extract gridfinder --lock datapkg.lock.yaml --geometry region.geojson -o extracts/
+irv-datapkg validate s3://bucket/irv-datapkg --check-files
+irv-datapkg validate workspace/catalogue --deep         # + STAC schemas, COG/GeoParquet profiles
+irv-datapkg audit s3://bucket/irv-datapkg --sample 100  # re-hash files, report mismatches
+irv-datapkg release s3://bucket/irv-datapkg 2026.2 --from 2026.1 --pin aqueduct_flood=v2-r2
+```
+
+Private datasets are read from `{BASE}-private` using the same credentials. The
+download cache defaults to `~/.cache/irv-datapkg` (set `IRV_DATAPKG_CACHE` to
+change it). Producers write the catalogue with `build_collection`, `build_item`
+and `CatalogWriter` (`add_collection`, `add_item`, `release`, `retire`).
+
+Quality checks, the checksum audit and the end-to-end CI test are described in
+[`docs/qa.md`](docs/qa.md); the plan for retiring consumers' download rules is in
+[`docs/deprecation.md`](docs/deprecation.md).
+
+The client installs without GDAL Python bindings (`pip install irv-datapkg`).
+The producer workflow also needs `pip install irv-datapkg[producer]`, or GDAL
+and cdsapi from conda-forge as in `environment.yml`.
+
 ### Development Notes
 
 In case of warnings about `GDAL_DATA` not being set, try running:
@@ -133,17 +199,20 @@ In case of warnings about `GDAL_DATA` not being set, try running:
 export GDAL_DATA=$(gdal-config --datadir)
 ```
 
-To format the workflow definition `Snakefile`:
+To format the workflow (snakefmt 2.x; settings in pyproject.toml):
 
 ```bash
-snakefmt Snakefile
+snakefmt Snakefile rules
 ```
 
-To format the Python helper scripts:
+To format the Python code (100 columns, from `[tool.black]` in pyproject.toml):
 
 ```bash
-black scripts
+black src tests scripts
 ```
+
+Tests: `pytest` (everything), `pytest -m "not e2e"` (fast unit tests) or
+`pytest -m e2e` (Snakemake end-to-end runs on synthetic data, docs/qa.md).
 
 ### Related work
 
